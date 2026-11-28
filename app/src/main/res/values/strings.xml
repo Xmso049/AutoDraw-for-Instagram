@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoDraw</string>
+    <string name="service_desc">Draws the image you picked into the area you chose by sending touches as if you were drawing with your finger. Touches are only sent when you tap DRAW.</string>
+</resources>

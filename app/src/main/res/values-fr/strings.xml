@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoDraw</string>
+    <string name="service_desc">Dessine l\'image choisie dans la zone définie en envoyant des touches comme si vous dessiniez avec le doigt. Les touches ne sont envoyées que lorsque vous appuyez sur DESSINER.</string>
+</resources>

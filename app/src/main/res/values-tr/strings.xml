@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AutoDraw</string>
+    <string name="service_desc">Seçtiğin resmi, belirlediğin alana parmakla çizilmiş gibi dokunuşlar göndererek çizer. Dokunuşlar yalnızca sen ÇİZ düğmesine bastığında gönderilir.</string>
+</resources>
