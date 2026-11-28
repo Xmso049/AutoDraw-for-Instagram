@@ -29,8 +29,12 @@ Both use the same app ID, so install only one of them at a time. When updating, 
 1. Download the APK and open it. Android will ask you to allow installing from your browser or file manager. 
    Play Protect may show a warning because the APK is not from the Play Store and uses an accessibility service. Tap **More details › Install anyway**. If it blocks the install completely, open Play Store › profile icon › **Play Protect** › ⚙ and turn off **Scan apps with Play Protect** while installing, then turn it back on.
 2. Open AutoDraw. In the **Setup** card:
-   - On Android 13+, tap **Allow restricted settings** (Settings › Apps › AutoDraw › ⋮ › Allow restricted settings). If the accessibility switch is greyed out, this is why.
-   - Turn on **AutoDraw** in Accessibility settings.
+   - On Android 13+, Android blocks accessibility for apps installed outside the Play Store. To allow it:
+     1. First try to turn on **AutoDraw** in Accessibility settings. Android will show a "Restricted setting" message. Tap **OK**.
+     2. Without closing Settings, go back and open **Apps** (or use the Settings search bar and look for **Apps**), find **AutoDraw**, tap **⋮** at the top right and choose **Allow restricted settings**.
+     3. If the **⋮** menu or the option is missing, repeat step 1 first, then try again right away. The menu can differ by phone brand.
+     4. Go back to Accessibility settings and turn on **AutoDraw**.
+   - On Android 12 or older, just turn on **AutoDraw** in Accessibility settings.
 3. Choose an image.
 4. Tap the bottom button to show the draw area and open Instagram.
 5. Open Instagram's draw screen, pick a pen, adjust the box and tap **DRAW**.
