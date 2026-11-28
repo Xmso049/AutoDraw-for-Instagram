@@ -12,7 +12,7 @@ Just install the APK on your phone. No computer, cable or ADB needed.
 
 ## Download
 
-Get the latest APK from the [Releases](../../releases) page. Two versions are published:
+Get the latest APK from the [Releases](../../releases) page. Only download APKs from this repository's Releases page. Two versions are published:
 
 - `AutoDraw-with-logs.apk`: writes a debug log file while drawing (see [Debug logs](#debug-logs)). Pick this one if you want to report drawing problems.
 - `AutoDraw-no-logs.apk`: identical, but never writes any log file.
