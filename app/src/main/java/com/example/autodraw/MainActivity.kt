@@ -871,12 +871,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateService()
-        val b = DrawState.brushPx.toInt()
-        if (b != brushP && b in 2..40) {
-            brushP = b
-            buildUi()
-            if (mode == 3) refill()
-        }
+        // Auto brush sync from MEASURE disabled: the thickness slider is only changed by hand.
+        // The slider value is pushed back so drawing always uses it.
+        DrawState.brushPx = brushP.toFloat()
     }
 
     private fun refill() {
