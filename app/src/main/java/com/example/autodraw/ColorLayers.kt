@@ -2,11 +2,13 @@ package com.example.autodraw
 
 import android.graphics.Bitmap
 import android.graphics.PointF
+import android.graphics.RectF
 import java.util.Arrays
 import java.util.Random
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.sqrt
 import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
@@ -45,6 +47,7 @@ class ColorLayers(
 object ColorQuant {
 
     /** Chroma compression in k-means: c' = A*(sqrt(c+c0)-sqrt(c0)). */
+    private const val DETAIL_T = 0f   // v28: off (offline gain ~1.5% error for +200 strokes: not worth it). 16f = on
     private const val CHROMA_A = 12f
     private const val CHROMA_C0 = 6f
 
@@ -70,7 +73,7 @@ object ColorQuant {
         return x * x + y * y + z * z
     }
 
-    fun build(src: Bitmap, n: Int, maxSide: Int, darkBg: Boolean): ColorLayers {
+    fun build(src: Bitmap, n: Int, maxSide: Int, darkBg: Boolean, hybridLambda: Float = HybridLabel.MAIN_LAMBDA): ColorLayers {
         val sc = min(1f, maxSide.toFloat() / max(src.width, src.height))
         val w = max(16, (src.width * sc).roundToInt())
         val h = max(16, (src.height * sc).roundToInt())
@@ -131,6 +134,7 @@ object ColorQuant {
         // Local flatness weight: noisy / finely detailed (glitch) pixels count less in k-means, large flat areas
         // (body, clothing, etc.) count with full weight. This way the extra color slots don't just go to noise.
         lap("rgb+lab")
+        val labSharp = lab.copyOf()   // v27: sharp, uncompressed Lab (for fine-detail recovery)
         val wgt = FloatArray(total)
         computeFlatness(lab, w, h, wgt)
         lap("flatness")
@@ -169,7 +173,7 @@ object ColorQuant {
             sam[q * 3 + 2] = lab[idx[q] * 3 + 2]
         }
 
-        val k = n.coerceIn(2, 8)
+        val k = n.coerceIn(2, 12)
         // Initial centers: the densest, mutually distinct peaks of the color histogram (not random).
         // This way large flat areas (white, sky blue, shirt blue...) are guaranteed their own cluster.
         val cent = lloyd(sam, m, k, peakInit(sam, m, k), 24).first
@@ -190,8 +194,14 @@ object ColorQuant {
         val kc = keep.size
         val cc = FloatArray(kc * 3) { cent[keep[it / 3] * 3 + it % 3] }
 
-        // Assign each pixel to the nearest center
-        val labels = ByteArray(total)
+        val labels: ByteArray
+        if (DrawState.hybridEngine && kc >= 2) {
+            val hl: ByteArray? = try { HybridLabel.label(lab, labSharp, w, h, cc, kc, hybridLambda) } catch (_: OutOfMemoryError) { null }
+            if (hl == null) DrawLog.log("HYBRID out of memory -> old labelling")
+            labels = hl ?: nearestLabels(lab, cc, kc, w, h)
+        } else {
+        // Assign each pixel to the nearest centre
+        labels = ByteArray(total)
         for (i in 0 until total) {
             var bc = 0
             var bd = Float.MAX_VALUE
@@ -204,14 +214,13 @@ object ColorQuant {
             }
             labels[i] = bc.toByte()
         }
-        // Smooth region edges (3x3 majority). The darkest layer (outline lines) doesn't vote and
-        // doesn't change; thin black lines are preserved.
         var darkL = 0
         for (c in 1 until kc) if (cc[c * 3] < cc[darkL * 3]) darkL = c
         var lightL = 0
         for (c in 1 until kc) if (cc[c * 3] > cc[lightL * 3]) lightL = c
         modeKeepDark(labels, w, h, kc, darkL, if (kc >= 3 && lightL != darkL) lightL else -1)
         removeSpecks(labels, w, h, max(4, total / 40000))
+        }
         lap("assign+smooth+specks kc=$kc")
 
         // Layer colors = average of the actual pixels in that layer
@@ -241,6 +250,46 @@ object ColorQuant {
             colors[ni] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
         }
         for (i in 0 until total) labels[i] = remap[labels[i].toInt()].toByte()
+        // v27: Fine-detail recovery. Blur + majority filter + speck removal erase small, high-contrast details such as eyes, lashes and lips.
+        // If the final layer colour is farther than DETAIL_T from the pixel's real colour, the pixel is moved back to the nearest layer.
+        // The threshold is raised so that at most 2.5% of pixels are recovered, which keeps noisy images from gaining strokes.
+        if (DETAIL_T > 0f) {   // v42: when off (default) up to 2 s of empty computation is skipped
+            val kcn = colors.size
+            val colLab = FloatArray(kcn * 3)
+            for (c in 0 until kcn) rgbToLab(colors[c], colLab, c * 3)
+            val gainArr = FloatArray(total)
+            val nearIdx = ByteArray(total)
+            var err25 = 0
+            for (i in 0 until total) {
+                val cur = labels[i].toInt()
+                var bd = Float.MAX_VALUE
+                var bi = 0
+                var dCur = 0f
+                for (c in 0 until kcn) {
+                    val dd = d2(labSharp, i * 3, colLab, c * 3)
+                    if (dd < bd) { bd = dd; bi = c }
+                    if (c == cur) dCur = dd
+                }
+                nearIdx[i] = bi.toByte()
+                val sc = kotlin.math.sqrt(dCur)
+                gainArr[i] = sc - kotlin.math.sqrt(bd)
+                if (sc > 25f) err25++
+            }
+            var thr = DETAIL_T
+            while (thr < 60f) {
+                var cntR = 0
+                for (i in 0 until total) if (gainArr[i] > thr && nearIdx[i].toInt() != labels[i].toInt()) cntR++
+                if (cntR <= total * 0.025f) break
+                thr += 4f
+            }
+            var resc = 0
+            if (DETAIL_T > 0f) {
+                for (i in 0 until total) {
+                    if (gainArr[i] > thr && nearIdx[i].toInt() != labels[i].toInt()) { labels[i] = nearIdx[i]; resc++ }
+                }
+            }
+            DrawLog.log("BUILD detail rescue T=${"%.0f".format(thr)} px=$resc (${"%.2f".format(100f * resc / total)}%) err>25=${"%.1f".format(100f * err25 / total)}%")
+        }
 
         val pv = IntArray(total) { colors[labels[it].toInt()] }
         val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -290,7 +339,38 @@ object ColorQuant {
                 }
             }
         }
-        return if (any) out else null
+        if (!any) return null
+        // v28: Only LARGE regions (screen tone / glitch bands) count as halftone. Small (<~400 px) high-contrast
+        // blobs are real detail (eyes, lashes, jewellery) and must not be erased by the 7x7 average. In offline tests on this image
+        // 76 small components (largest 225 px) were erasing face/jewellery, while manga screen tone (46%) forms large components.
+        val minComp = max(200, n / 240)
+        val lblSeen = BooleanArray(n)
+        val qq = IntArray(n)
+        var kept = false
+        for (s0 in 0 until n) {
+            if (!out[s0] || lblSeen[s0]) continue
+            var head = 0
+            var tail = 0
+            qq[tail++] = s0
+            lblSeen[s0] = true
+            while (head < tail) {
+                val i = qq[head++]
+                val x = i % w
+                val y = i / w
+                for (dy in -1..1) for (dx in -1..1) {
+                    if (dx == 0 && dy == 0) continue
+                    val xx = x + dx
+                    val yy = y + dy
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+                    val j = yy * w + xx
+                    if (out[j] && !lblSeen[j]) { lblSeen[j] = true; qq[tail++] = j }
+                }
+            }
+            if (tail < minComp) {
+                for (t in 0 until tail) out[qq[t]] = false
+            } else kept = true
+        }
+        return if (kept) out else null
     }
 
     /** Replaces the color of the pixels in the mask with the (2r+1) box average (the average is taken from all neighbors). */
@@ -407,6 +487,28 @@ object ColorQuant {
         }
     }
 
+    /** If memory is short: the old path (nearest centre + 3x3 majority + speck removal). */
+    private fun nearestLabels(lab: FloatArray, cc: FloatArray, kc: Int, w: Int, h: Int): ByteArray {
+        val total = w * h
+        val labels = ByteArray(total)
+        for (i in 0 until total) {
+            var bc = 0
+            var bd = Float.MAX_VALUE
+            for (c in 0 until kc) {
+                val dd = d2(lab, i * 3, cc, c * 3)
+                if (dd < bd) { bd = dd; bc = c }
+            }
+            labels[i] = bc.toByte()
+        }
+        var darkL = 0
+        for (c in 1 until kc) if (cc[c * 3] < cc[darkL * 3]) darkL = c
+        var lightL = 0
+        for (c in 1 until kc) if (cc[c * 3] > cc[lightL * 3]) lightL = c
+        modeKeepDark(labels, w, h, kc, darkL, if (kc >= 3 && lightL != darkL) lightL else -1)
+        removeSpecks(labels, w, h, max(4, total / 40000))
+        return labels
+    }
+
     /** 3x3 majority filter; pixels in the [dark] layer don't change and don't vote. */
     private fun modeKeepDark(lab: ByteArray, w: Int, h: Int, kc: Int, dark: Int, light: Int = -1) {
         val src = lab.copyOf()
@@ -502,7 +604,7 @@ object ColorQuant {
         // Greedy forward selection
         val chosen = ArrayList<Int>()
         val best = FloatArray(m) { Float.MAX_VALUE }
-        val limit = maxN.coerceIn(1, 8).coerceAtMost(pn)
+        val limit = maxN.coerceIn(1, 12).coerceAtMost(pn)
         var curErr = Double.MAX_VALUE
         while (chosen.size < limit) {
             var bp = -1
@@ -970,20 +1072,47 @@ object OutlineLayer {
     private const val MIN_COMP = 10       // center-line pieces shorter than this are treated as noise and dropped
     private const val BH_WEAK = 8f        // hysteresis: weak line threshold (accepted if connected to a strong line)
     private const val GRAY_WEAK = 220f
-    private const val CHROMA_BH = 60f     // let a colored pixel count as a line: at least this much darker than the neighbor closing
+    private const val CHROMA_BH = 22f     // count a coloured pixel as a line: at least this much darker than its neighbours (v33: 60 -> 22; on saturated backgrounds (magenta) thin dark lines blended into the mid-tone and were never caught: 0 lines on the woman drawing, 22 gives face+hair+shoulder)
     private const val CHROMA_GRAY = 110f  // ... and darker than this
     private const val BRIDGE_R = 8        // bridge to another piece within this many pixels of the line ends
 
     /** Adds the line layer to ColorLayers if one is found (color = darkest layer color), otherwise returns it as is. */
     fun attach(cl: ColorLayers): ColorLayers {
         if (cl.outline != null || cl.colors.isEmpty()) return cl
-        val sk = skeleton(cl.rgb, cl.labels, cl.w, cl.h)
+        // v34: If the image is mostly dark (light thin lines on a dark background), the line layer works in REVERSE:
+        // light thin structures are found against the background (top-hat with a 5x5 opening) and drawn in the lines' own mean colour.
+        // The earlier version only looked for dark lines; light hair strands / lashes blended into mid-tones in the main layers and vanished.
+        var dark80 = 0
+        for (c in cl.rgb) {
+            val gg = 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)
+            if (gg < 55f) dark80++   // v36: 80 -> 55 (magenta background #DA0164 has brightness 77: a car/woman image was wrongly treated as dark and its lines vanished)
+        }
+        val light = dark80 > cl.rgb.size * 0.6f
+        val sk = if (light) lightSkeleton(cl.rgb, cl.w, cl.h) else skeleton(cl.rgb, cl.labels, cl.w, cl.h)
         var any = false
         for (b in sk) if (b) { any = true; break }
         if (!any) return cl
         val cols = IntArray(cl.colors.size + 1)
         for (i in cl.colors.indices) cols[i] = cl.colors[i]
-        cols[cl.colors.size] = cl.colors[0]
+        cols[cl.colors.size] = if (light) {
+            // v36: colour = mean of the brighter half of the line pixels (the mean of all came out dull/brown: #795E5D)
+            val lums = ArrayList<Float>()
+            for (i in sk.indices) if (sk[i]) {
+                val c = cl.rgb[i]
+                lums.add(0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255))
+            }
+            lums.sort()
+            val med = if (lums.isEmpty()) 0f else lums[lums.size / 2]
+            var sr = 0L; var sg = 0L; var sb = 0L; var cnt = 0L
+            for (i in sk.indices) if (sk[i]) {
+                val c = cl.rgb[i]
+                if (0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255) < med) continue
+                sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; cnt++
+            }
+            if (cnt == 0L) cnt = 1L
+            (0xFF shl 24) or ((sr / cnt).toInt() shl 16) or ((sg / cnt).toInt() shl 8) or (sb / cnt).toInt()
+        } else cl.colors[0]
+        DrawLog.log("  OUTLINE mode=${if (light) "LIGHT(koyu zemin)" else "DARK"} skel=${sk.count { it }} color=#%06X".format(cols[cl.colors.size] and 0xFFFFFF))
         return ColorLayers(cl.w, cl.h, cl.labels, cols, cl.preview, cl.rgb, sk)
     }
 
@@ -1012,6 +1141,64 @@ object OutlineLayer {
             out[y * w + x] = v
         }
         return out
+    }
+
+    /** Light thin lines on a dark background: top-hat (grey - opening) threshold + hysteresis + thinning + short-piece removal. */
+    private fun lightSkeleton(rgb: IntArray, w: Int, h: Int): BooleanArray {
+        val n = w * h
+        val g = FloatArray(n)
+        for (i in 0 until n) {
+            val c = rgb[i]
+            g[i] = 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255)
+        }
+        val opened = rank(rank(g, w, h, 2, false), w, h, 2, true)
+        // Thresholds 20/12 -> 10/6: faint (burgundy/pink, brightness ~25-35 above the background) eye lines vanished at 20;
+        // at 10/6 pupil, lashes and eyelid come out (offline test, dark girl crop). Works on dark images only.
+        val strong = BooleanArray(n) { g[it] - opened[it] > 10f }
+        val weak = BooleanArray(n) { g[it] - opened[it] > 6f }
+        val mask = BooleanArray(n)
+        val qh = IntArray(n)
+        var head = 0
+        var tail = 0
+        for (i in 0 until n) if (strong[i]) { mask[i] = true; qh[tail++] = i }
+        while (head < tail) {
+            val i = qh[head++]
+            val x = i % w
+            val y = i / w
+            for (dy in -1..1) for (dx in -1..1) {
+                if (dx == 0 && dy == 0) continue
+                val xx = x + dx
+                val yy = y + dy
+                if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+                val j = yy * w + xx
+                if (weak[j] && !mask[j]) { mask[j] = true; qh[tail++] = j }
+            }
+        }
+        val sk = thin(mask, w, h)
+        val seen = BooleanArray(n)
+        val q = IntArray(n)
+        for (s0 in 0 until n) {
+            if (!sk[s0] || seen[s0]) continue
+            var hd = 0
+            var tl = 0
+            q[tl++] = s0
+            seen[s0] = true
+            while (hd < tl) {
+                val i = q[hd++]
+                val x = i % w
+                val y = i / w
+                for (dy in -1..1) for (dx in -1..1) {
+                    if (dx == 0 && dy == 0) continue
+                    val xx = x + dx
+                    val yy = y + dy
+                    if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue
+                    val j = yy * w + xx
+                    if (sk[j] && !seen[j]) { seen[j] = true; q[tl++] = j }
+                }
+            }
+            if (tl < MIN_COMP) for (t in 0 until tl) sk[q[t]] = false
+        }
+        return sk
     }
 
     private fun skeleton(rgb: IntArray, labels: ByteArray, w: Int, h: Int): BooleanArray {
@@ -1192,7 +1379,7 @@ object OutlineLayer {
     }
 
     /** Zhang-Suen thinning: 1-pixel-wide center line. */
-    private fun thin(src: BooleanArray, w: Int, h: Int): BooleanArray {
+    internal fun thin(src: BooleanArray, w: Int, h: Int): BooleanArray {
         val m = src.copyOf()
         if (w < 3 || h < 3) return m
         val del = IntArray(w * h)
@@ -1349,10 +1536,11 @@ object ColorFill {
 
     /** Row spacing / brush thickness. Below 1: rows overlap, so no gap line is left between them. */
     private const val ROW_FACTOR = 0.72f
+    private const val DARK_GAP_LUM = 45   // the edge margin applies only to neighbour layers darker by at least this much (brightness)
 
     /** Batch drawing accepts more strokes; with a thin brush (many rows) even more. */
     fun strokeCap(brush: Float): Int =
-        if (DrawState.batch) (if (brush < 3f) 9000 else if (brush < 4f) 5000 else 3000) else MAX_STROKES
+        if (DrawState.batch) (if (brush < 3f) 14000 else if (brush < 4f) 5000 else 3000) else MAX_STROKES
 
     /**
      * Rows are ALWAYS drawn as separate, straight (2-point) lines. In chains joined with zigzags, the short vertical connector pieces at the
@@ -1361,6 +1549,103 @@ object ColorFill {
      * The start and end of a straight line come out right regardless of speed.
      */
     fun linkRows(): Boolean = false
+
+    /** v39: face mask = superellipse |u|^3+|v|^3<=1 (cuts the corners; soft transition into the main drawing). */
+    fun faceMask(cl: ColorLayers): BooleanArray {
+        val w = cl.w
+        val h = cl.h
+        val m = BooleanArray(w * h)
+        for (y in 0 until h) {
+            val v = kotlin.math.abs((y + 0.5f) / h * 2f - 1f)
+            val v3 = v * v * v
+            for (x in 0 until w) {
+                val u = kotlin.math.abs((x + 0.5f) / w * 2f - 1f)
+                m[y * w + x] = u * u * u + v3 <= 1f
+            }
+        }
+        return m
+    }
+
+    /** v49: detail pass fill (same mask as the face; simplify = DETAIL_SIMPLIFY). */
+    fun detailFill(p: DetailPass, fw: Float, fh: Float, brush: Float): List<List<List<PointF>>> =
+        generate(p.cl, p.rect.width() * fw, p.rect.height() * fh, brush, strokeCap(brush), linkRows(), DrawState.DETAIL_SIMPLIFY, faceMask(p.cl))
+
+    /** v49: removes the inner rectangles of the given regions from the main fill. */
+    fun clipMain(fill: List<List<List<PointF>>>, rects: List<RectF>): List<List<List<PointF>>> =
+        if (rects.isEmpty()) fill else fill.map { layer -> var l = layer; for (r in rects) l = clipOutside(l, faceInner(r)); l }
+
+    /** v39: inner rectangle the main strokes are clipped to = the square that fits exactly inside the mask (0.79 ratio); the remaining ring is drawn twice, with the face on top. */
+    fun faceInner(r: RectF): RectF {
+        val cx = (r.left + r.right) / 2f
+        val cy = (r.top + r.bottom) / 2f
+        val hw = r.width() * 0.79f / 2f
+        val hh = r.height() * 0.79f / 2f
+        return RectF(cx - hw, cy - hh, cx + hw, cy + hh)
+    }
+
+    /** The part [t0,t1] of segment [a]->[b] that lies INSIDE the rectangle (Liang-Barsky); null if none. */
+    private fun segInside(ax: Float, ay: Float, bx: Float, by: Float, r: RectF): FloatArray? {
+        var t0 = 0f
+        var t1 = 1f
+        val dx = bx - ax
+        val dy = by - ay
+        val p = floatArrayOf(-dx, dx, -dy, dy)
+        val q = floatArrayOf(ax - r.left, r.right - ax, ay - r.top, r.bottom - ay)
+        for (i in 0 until 4) {
+            if (p[i] == 0f) {
+                if (q[i] < 0f) return null
+            } else {
+                val t = q[i] / p[i]
+                if (p[i] < 0f) {
+                    if (t > t1) return null
+                    if (t > t0) t0 = t
+                } else {
+                    if (t < t0) return null
+                    if (t < t1) t1 = t
+                }
+            }
+        }
+        return if (t1 - t0 <= 1e-6f) null else floatArrayOf(t0, t1)
+    }
+
+    /**
+     * v38: clips strokes to the OUTSIDE of the rectangle (normalised box space); the parts inside are dropped (the face second pass
+     * redraws that area completely anyway). This avoids both double drawing and unnecessary strokes.
+     */
+    fun clipOutside(strokes: List<List<PointF>>, r: RectF): List<List<PointF>> {
+        val out = ArrayList<List<PointF>>()
+        for (st in strokes) {
+            if (st.isEmpty()) continue
+            if (st.size == 1) {
+                val a = st[0]
+                if (!(a.x >= r.left && a.x <= r.right && a.y >= r.top && a.y <= r.bottom)) out.add(st)
+                continue
+            }
+            var cur = ArrayList<PointF>()
+            for (i in 0 until st.size - 1) {
+                val a = st[i]
+                val b = st[i + 1]
+                val iv = segInside(a.x, a.y, b.x, b.y, r)
+                if (iv == null) {
+                    if (cur.isEmpty()) cur.add(a)
+                    cur.add(b)
+                } else {
+                    if (iv[0] > 1e-6f) {
+                        if (cur.isEmpty()) cur.add(a)
+                        cur.add(PointF(a.x + (b.x - a.x) * iv[0], a.y + (b.y - a.y) * iv[0]))
+                    }
+                    if (cur.size >= 2) out.add(cur)
+                    cur = ArrayList()
+                    if (iv[1] < 1f - 1e-6f) {
+                        cur.add(PointF(a.x + (b.x - a.x) * iv[1], a.y + (b.y - a.y) * iv[1]))
+                        cur.add(b)
+                    }
+                }
+            }
+            if (cur.size >= 2) out.add(cur)
+        }
+        return out
+    }
 
     /** Index of the layer that has the same color as the canvas (needs no drawing), or -1 if none. Doesn't touch the line layer. */
     fun baseLayer(cl: ColorLayers, ignoreCanvas: Boolean = false): Int {
@@ -1428,12 +1713,14 @@ object ColorFill {
         brush: Float,
         maxStrokes: Int = MAX_STROKES,
         link: Boolean = true,
-        minRun: Int = 1
+        minRun: Int = 1,
+        /** v39 face pass: only pixels inside this mask are drawn; the base layer is not skipped. */
+        mask: BooleanArray? = null
     ): List<List<List<PointF>>> {
         val w = cl.w
         val h = cl.h
         val n = w * h
-        val scale = max(0.01f, min(boxW / w, boxH / h))   // screen pixels / map pixels
+        val scale = max(0.01f, min(boxW / w, boxH / h))   // ekran pikseli / harita pikseli
         val br = max(2f, brush)
         val s = max(0.3f, ROW_FACTOR * br / scale)         // row spacing (map pixels, can go below 1 so no gaps are left between rows with a thin brush); denser than the brush: rows overlap
         val r = max(0.75f, 0.42f * br / scale)             // margin inward from the image edge
@@ -1443,7 +1730,7 @@ object ColorFill {
         val gapMax = max(1, (0.6f * br / scale).toInt())   // pass over gaps up to this size
         val half = s / 2f
         val linkDist = if (link) 1.7f * s else -1f                            // distance for joining lines with a zigzag
-        val maxChainMap = 3500f / scale                    // longest length of a single stroke
+        val maxChainMap = 3500f / scale                    // tek hareketin en uzun boyu
         // Bridge: if between two pieces in the same row there are only pixels of layers that will be drawn LATER (lighter),
         // a line is drawn across; the next layer covers those pixels anyway. Instead of starting a new stroke
         // (~45 ms fixed time), crossing the gap quickly is cheaper, so the bridge is built as long as that holds.
@@ -1461,32 +1748,36 @@ object ColorFill {
             lumArr[c] = lv
             if (lv > lumBest) { lumBest = lv; lightK = c }
         }
-        val lab = cleanRuns(cl.labels, w, h, minRun, lumArr, lightK)
-        val skipK = baseLayer(cl)
+        val srcLab = if (minRun >= 3) absorbBlobs(cl.labels, w, h, nLab, cl.colors) else cl.labels
+        val lab = cleanRuns(srcLab, w, h, minRun, lumArr, lightK)
+        val skipK = if (mask != null) -1 else baseLayer(cl)
 
         // Layers are independent: each is computed on its own thread
         fun layer(k: Int): List<List<PointF>> {
             if (k == skipK) {
-                DrawLog.log("  FILL layer=$k SKIPPED (background color)")
+                DrawLog.log("  FILL layer=$k SKIPPED (zemin rengi)")
                 return emptyList()
             }
             val tk = System.nanoTime()
-            val sp = cl.sparkle
+            val sp = cl.sparkle?.let { m -> if (mask == null) m else BooleanArray(n) { m[it] && mask[it] } }
             if (sp != null && k == cl.count - 1) {
                 val o = SparkleLayer.strokes(sp, w, h, s, 0.5f * br / scale).map { normalize(it, w, h) }
                 DrawLog.log("  FILL layer=$k SPARKLE strokes=${o.size} ${DrawLog.ms(tk)}ms")
                 return o
             }
-            val ol = cl.outline
+            val ol = cl.outline?.let { m -> if (mask == null) m else BooleanArray(n) { m[it] && mask[it] } }
             if (ol != null && k == cl.fillCount) {
                 val o = OutlineLayer.strokes(ol, w, h).map { normalize(it, w, h) }
                 DrawLog.log("  FILL layer=$k OUTLINE strokes=${o.size} ${DrawLog.ms(tk)}ms")
                 return o
             }
-            val inside = BooleanArray(n) { lab[it].toInt() == k }
+            val inside = BooleanArray(n) { lab[it].toInt() == k && (mask == null || mask[it]) }
             // The edge margin is applied only against DARKER neighbors (already drawn) and the image edge.
             // The part spilling onto a lighter neighbor is covered later by that light layer, so no gaps are left between regions.
-            val dIn = dtTo(BooleanArray(n) { lab[it].toInt() < k }, w, h)
+            // v32: the margin applies only against clearly DARKER layers (brightness difference >= 45). Between neighbour layers of similar
+            // brightness (sky clouds, skin/hair tones) the margin left gaps (feather-thin black lines).
+            // Offline test: character ΔE 11.35 -> 9.89 (p99 62 -> 48), girl face 6.40 -> 5.90; strokes +2..9%.
+            val dIn = dtTo(BooleanArray(n) { val q = lab[it].toInt(); q < k && lumArr[q] <= lumArr[k] - DARK_GAP_LUM }, w, h)
             val core = BooleanArray(n)
             for (y in 0 until h) {
                 for (x in 0 until w) {
@@ -1657,7 +1948,7 @@ object ColorFill {
         var totalStrokes = 0
         for (l in out) totalStrokes += l.size
         DrawLog.log("FILL DONE strokes=$totalStrokes cores=$cores ${DrawLog.ms(tAll)}ms")
-        holeReport(out, lab, cl.fillCount, w, h, 0.5f * br / scale)
+        if (DrawLog.verboseDiag) holeReport(out, lab, cl.fillCount, w, h, 0.5f * br / scale)   // v47: diagnostics only; does not affect the drawing, ~0.25 s
         if (cl.sparkle != null && out.size >= 2) {
             val head = capStrokes(out.subList(0, out.size - 1), w, h, maxStrokes)
             return head + listOf(out[out.size - 1])
@@ -1670,6 +1961,65 @@ object ColorFill {
      * Only pieces that are also short vertically (a real speck / glitch piece) are removed; pieces extending vertically
      * (contour, thin line) are kept. So many small strokes disappear but no holes are left.
      */
+    private const val THIN_MARGIN = 30   // v45: a thin stripe that differs from both neighbours by this much (brightness) is real detail (cord, wrist band); it is not removed
+
+
+    /**
+     * v50: Merges the least noticeable small blobs into a neighbour (at 2D component level). If the colour difference (Lab ΔE) is small a larger blob
+     * is removed; if it is clearly different only very small ones are. Offline test (map 400): at the same visual error (including pixels with ΔE>40)
+     * about 2% fewer strokes than plain simplify level 5. Something plain simplify cannot do on its own: long but almost
+     * invisible colour-transition blobs.
+     */
+    private fun absorbBlobs(src: ByteArray, w: Int, h: Int, nLab: Int, colors: IntArray): ByteArray {
+        if (nLab < 2) return src
+        val dE = Array(nLab) { a -> FloatArray(nLab) { b -> if (a == b) 0f else sqrt(ColorQuant.colorDist2(colors[a] and 0xFFFFFF, colors[b] and 0xFFFFFF)) } }
+        val out = src.copyOf()
+        val total = w * h
+        val comp = IntArray(total)
+        val queue = IntArray(total)
+        val tally = IntArray(nLab)
+        for (iter in 0 until 2) {
+            java.util.Arrays.fill(comp, 0)
+            var cid = 0
+            for (start in 0 until total) {
+                if (comp[start] != 0) continue
+                cid++
+                val l = out[start].toInt()
+                var qh = 0
+                var qt = 0
+                queue[qt++] = start
+                comp[start] = cid
+                java.util.Arrays.fill(tally, 0)
+                var big = false
+                while (qh < qt) {
+                    val p = queue[qh++]
+                    val y = p / w
+                    val x = p - y * w
+                    // 4 neighbours
+                    for (d in 0 until 4) {
+                        val nx = x + (if (d == 0) 1 else if (d == 1) -1 else 0)
+                        val ny = y + (if (d == 2) 1 else if (d == 3) -1 else 0)
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue
+                        val q = ny * w + nx
+                        val ql = out[q].toInt()
+                        if (ql == l) {
+                            if (comp[q] == 0) { comp[q] = cid; queue[qt++] = q }
+                        } else tally[ql]++
+                    }
+                }
+                if (qt > 400) continue
+                var bn = -1
+                var bc = 0
+                for (c in 0 until nLab) if (tally[c] > bc) { bc = tally[c]; bn = c }
+                if (bn < 0) continue
+                val d = dE[l][bn]
+                val amax = if (d < 10f) 150 else if (d < 20f) 50 else 8
+                if (qt <= amax) for (i in 0 until qt) out[queue[i]] = bn.toByte()
+            }
+        }
+        return out
+    }
+
     private fun cleanRuns(src: ByteArray, w: Int, h: Int, m: Int, lum: IntArray? = null, light: Int = -1): ByteArray {
         if (m <= 1) return src
         val mv = kotlin.math.ceil(1.6f * m).toInt()
@@ -1784,6 +2134,17 @@ object ColorFill {
                     var protectedRun = false
                     for (x in st[i] until en[i]) if (keepDark[base + x]) { protectedRun = true; break }
                     if (protectedRun) continue
+                    if (lum != null && i > 0 && i < nr - 1) {
+                        val a = out[base + st[i]].toInt()
+                        val b = out[base + st[i] - 1].toInt()
+                        val d = out[base + en[i]].toInt()
+                        if (a < lum.size && b < lum.size && d < lum.size) {
+                            val lc = lum[a]
+                            val lo = min(lum[b], lum[d])
+                            val hi = max(lum[b], lum[d])
+                            if (lc < lo - THIN_MARGIN || lc > hi + THIN_MARGIN) continue
+                        }
+                    }
                     val left = if (i > 0) en[i - 1] - st[i - 1] else -1
                     val right = if (i < nr - 1) en[i + 1] - st[i + 1] else -1
                     val srcLab = if (left >= right) out[base + st[i] - 1] else out[base + en[i]]

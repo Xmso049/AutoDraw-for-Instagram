@@ -39,7 +39,7 @@ object DrawState {
      */
     @Volatile var turbo: Int = 0
 
-    // ---------- Color mode ----------
+    // ---------- Renkli mod ----------
 
     /** Is color mode selected? */
     @Volatile var colorMode: Boolean = false
@@ -79,6 +79,32 @@ object DrawState {
 
     /** Ready fill for the main-screen preview (generated at the default box size). */
     @Volatile var previewFill: List<List<List<PointF>>>? = null
+
+    /** v38: face-region second pass (anime face detection): the face's own screen-resolution layers + normalised box + preview fill. */
+    /** v39: the user can turn off face detail. */
+    @Volatile var faceOn: Boolean = true
+
+    /**
+     * v41: while the face pass is active it carries the face detail, so the main drawing is produced coarser.
+     * Offline measurement (k=12): main map 500 -> 400 cuts ~8% of strokes without hurting ΔE; simplify 2 -> 3 saves another ~8% (ΔE +0.2).
+     * The user can go above this with the slider (max) but not below it.
+     */
+    const val FACE_MAIN_SIDE = 400
+    const val FACE_MAIN_SIMPLIFY = 4
+    fun mainSimplify(faceActive: Boolean): Int = if (faceActive && faceOn) maxOf(simplify, FACE_MAIN_SIMPLIFY) else simplify
+
+    /** v42: hybrid (SGM) labelling; when off, v41 behaviour. */
+    @Volatile var hybridEngine: Boolean = true
+
+    /** v49: extra detail passes for the regions with the highest error (hand, cord...). 0 = off. */
+    @Volatile var detailRois: Int = 3
+    const val DETAIL_SIMPLIFY = 3
+    @Volatile var detail: List<DetailPass> = emptyList()
+    @Volatile var detailFill: List<List<List<List<PointF>>>> = emptyList()
+
+    @Volatile var faceLayers: ColorLayers? = null
+    @Volatile var faceRect: RectF? = null
+    @Volatile var facePreviewFill: List<List<List<PointF>>>? = null
     @Volatile var previewFitW: Float = 1f
     @Volatile var previewFitH: Float = 1f
     @Volatile var previewBrush: Float = 2f

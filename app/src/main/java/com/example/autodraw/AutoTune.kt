@@ -127,8 +127,8 @@ object AutoTune {
                 q++
             }
         }
-        val sse = DoubleArray(9)
-        for (kk in 1..8) {
+        val sse = DoubleArray(13)
+        for (kk in 1..12) {
             var bestE = Double.MAX_VALUE
             for (seed in 0 until 2) {
                 val e = ColorQuant.kmeansRun(sam, m, kk, java.util.Random(7L + seed * 31L + kk * 101L)).second
@@ -142,8 +142,11 @@ object AutoTune {
             colorful > 25.0 -> 0.065
             else -> 0.08
         }
-        var dom = 8
-        for (kk in 2..8) {
+        // v30: ceiling 8 -> 12 (for edge-dense, non-halftone colour images). Offline test: k=8->12 mean error 12.1->10.9, face 19.8->16.5,
+        // team 16.2->13; stroke count about +27%. On flat / few-colour images the error threshold already stops earlier.
+        val domCap = if (colorful > 25.0) 12 else 8
+        var dom = domCap
+        for (kk in 2..domCap) {
             if (sse[kk] <= sse[1] * targetResidual) {
                 dom = kk
                 break
@@ -184,22 +187,29 @@ object AutoTune {
         }
         var detail = (25 + e * 200f).toInt().coerceIn(30, 70)
         // Color mode is heavy to compute: give images with dense edges (fine detail / text) slightly more resolution
-        if (mode == 3) detail = min(detail, if (strongRatio > 0.12f) 62 else 50)
         // Simplification removes small specks (text, thin lines): reduce it for images with dense edges
-        val simplify = when {
+        // Offline port: the face stayed ~35 pixels wide (eye/lip 3-4 px); going from map side 386 -> 500
+        // clearly improves eyes, lashes and mouth and does not increase strokes (8972 -> 8061), because the row count depends on the screen box.
+        if (mode == 3) detail = if (!halftone && strongRatio > 0.12f) 100 else min(detail, if (strongRatio > 0.12f) 62 else 50)
+        // Simplify removes small blobs (text, thin lines): reduce it on edge-dense images
+        val simplify0 = when {
             strongRatio > 0.12f -> 2
             e > 0.14f -> 2
             e > 0.09f -> 3
             e > 0.05f -> 4
             else -> 5
         }
+        // v30: if more than 8 colours were chosen, the minimum stripe width is at least 3: in offline tests (map 500) k=12 + simplify 3
+        // lowered the error compared with k=8 + simplify 2 while raising strokes by +17% on a character and +5% on a face (k=12 + simplify 2: +27%).
+        // At high resolution (detail 100) simplify 3 saves only ~4% strokes but erases eye detail -> stays at 2
+        val simplify = if (dom > 8 && !halftone && detail < 100) max(simplify0, 3) else simplify0
         return Result(
             mode = mode,
             detail = detail,
             edge = (30 + bimodal * 30f).toInt().coerceIn(30, 65),
             spacing = (35 - e * 60f).toInt().coerceIn(10, 35),
             tone = (50 - (toneMean - 0.45f) * 100f).toInt().coerceIn(25, 75),
-            colors = (if (halftone) dom.coerceIn(4, 6) else dom.coerceIn(3, 8)),
+            colors = (if (halftone) dom.coerceIn(4, 6) else dom.coerceIn(3, 12)),
             simplify = simplify
         )
     }

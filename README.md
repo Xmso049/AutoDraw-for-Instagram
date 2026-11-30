@@ -39,9 +39,16 @@ Both use the same app ID, so install only one of them at a time. When updating, 
 4. Tap the bottom button to show the draw area and open Instagram.
 5. Open Instagram's draw screen, pick a pen, adjust the box and tap **DRAW**.
 
-Press **volume down** at any time to stop.
+Press **volume down** at any time to stop, or use the on-screen **Pause** button to hold the drawing and resume it later. Drawing also pauses automatically when a call or alarm comes to the front.
 
 For best results in color mode, pick the pen size in Instagram and tap **MEASURE** in the draw box once, so the app knows the real brush thickness.
+
+## How it draws (color mode)
+
+- **Hybrid labelling:** the image is reduced to a palette and every pixel is labelled with an edge-aware, spatially coherent solver. Flat gradients merge into clean areas while real edges and thin lines are kept, which means fewer strokes for the same look.
+- **Face and detail passes:** an anime face is found on the device (no network, no ML download) and drawn a second time at screen resolution with its own palette. The areas where the first pass lost the most detail (fingers, cords, text) get the same treatment. The number of extra detail areas can be changed in **Advanced** (Off / 1 / 2 / 3).
+- **Adaptive speed:** after every group of strokes the app checks the screen. If the phone cancelled strokes it slows down by itself, and it speeds up again after clean groups. Turbo only applies where it is safe.
+- **Retry:** strokes that did not register are retried with slightly shifted geometry.
 
 ## Privacy
 
@@ -68,6 +75,11 @@ The APKs are created under `app/build/outputs/apk/`.
 You can also fork the repository and run the **Build APK** workflow in the **Actions** tab. Both APKs appear under **Artifacts**.
 
 Release APKs are signed with the maintainer's key through GitHub secrets. Your own builds use the default debug key, so they cannot be installed over the official APK: uninstall one before installing the other.
+
+## Credits
+
+- Anime face detection uses the `lbpcascade_animeface` cascade by nagadomi (the repository states no licence), converted to a plain text format and evaluated in Kotlin.
+- The labelling solver is inspired by Potts-model / semi-global matching ideas.
 
 ## Bugs and feedback
 

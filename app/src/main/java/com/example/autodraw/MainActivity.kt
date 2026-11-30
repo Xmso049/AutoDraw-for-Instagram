@@ -37,6 +37,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -437,7 +438,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(12), 0, dp(2))
         })
 
-        // 1 - Image
+        // 1 - Resim
         val c1 = card()
         c1.addView(cardHeader(1, L.t("Resim", "Image", "Image")))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
@@ -489,7 +490,7 @@ class MainActivity : AppCompatActivity() {
         ) { pick.launch("image/*") })
         root.addView(c1)
 
-        // 2 - Settings
+        // 2 - Ayarlar
         val c2 = card()
         c2.addView(cardHeader(2, L.t("Ayarlar", "Settings", "Réglages")))
         c2.addView(switchRow(
@@ -542,7 +543,7 @@ class MainActivity : AppCompatActivity() {
         c2.addView(shadeBox)
 
         val cBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        cBox.addView(valueSlider(L.t("Renk sayısı", "Number of colors", "Nombre de couleurs"), { "$it" }, 3, 8, colorsN) {
+        cBox.addView(valueSlider(L.t("Renk sayısı", "Number of colors", "Nombre de couleurs"), { "$it" }, 3, 12, colorsN) {
             colorsN = it
             recompute()
         })
@@ -585,6 +586,16 @@ class MainActivity : AppCompatActivity() {
             "1 = full detail, higher = faster. Small specks and thin bits are removed (bright spots such as eye highlights are kept). The preview below updates live with the slider.",
             "1 = tous les détails, plus haut = plus rapide. Les petites taches et parties fines sont supprimées (les points lumineux comme les reflets des yeux sont conservés). L'aperçu ci-dessous se met à jour en direct."
         )))
+        cBox.addView(switchRow(
+            L.t("Yüz detayı (otomatik)", "Face detail (auto)", "Détail du visage (auto)"),
+            L.t("Anime yüzü bulunursa yüz ayrı paletle, ekran çözünürlüğünde ve üstüne çizilir; geri kalan biraz kabalaşır.",
+                "If an anime face is found it is drawn on top with its own palette at screen resolution; the rest gets slightly coarser.",
+                "Si un visage anime est trouvé, il est dessiné par-dessus avec sa propre palette en pleine résolution ; le reste est un peu plus grossier."),
+            DrawState.faceOn
+        ) { c ->
+            DrawState.faceOn = c
+            recompute()
+        })
         previewMini = StrokePreview(this)
         cBox.addView(previewMini, LinearLayout.LayoutParams(MATCH, dp(240)).apply { topMargin = dp(8) })
         colorBox = cBox
@@ -621,6 +632,31 @@ class MainActivity : AppCompatActivity() {
             "1 = shorter waits · 2 = + shorter corner time, 1.5x speed · 3 = fastest. If lines come out missing or broken, go down one level.",
             "1 = attentes plus courtes · 2 = + temps de coin réduit, vitesse ×1,5 · 3 = le plus rapide. Si des traits manquent ou sont cassés, baissez d'un niveau."
         )))
+        adv.addView(hint(L.t(
+            "Adaptif hız (otomatik, ayrı ayar yok): her grup çizildikten sonra uygulama ekranı kontrol eder. Telefon çizgileri iptal edip eksik bırakırsa kendiliğinden yavaşlar; iki grup temiz giderse tekrar hızlanır (en çok 1,6×). Turbo yalnızca başlangıç hızını ve bekleme sürelerini kısaltır.",
+            "Adaptive speed (automatic, no setting): after each group the app checks the screen. If the phone cancels strokes and leaves gaps it slows down by itself; after two clean groups it speeds up again (up to 1.6x). Turbo only shortens the starting speed and waits.",
+            "Vitesse adaptative (automatique, sans réglage) : après chaque groupe l'app vérifie l'écran. Si le téléphone annule des traits et laisse des trous, elle ralentit seule ; après deux groupes propres elle réaccélère (jusqu'à ×1,6). Turbo ne raccourcit que la vitesse de départ et les attentes."
+        )))
+        adv.addView(label(L.t("Ek detay bölgeleri (el, kordon...)", "Extra detail areas (hands, laces...)", "Zones de détail supplémentaires (mains, lacets...)")))
+        val (detSeg, _) = segmented(
+            listOf(L.t("Kapalı", "Off", "Désactivé"), "1", "2", "3"), DrawState.detailRois.coerceIn(0, 3)
+        ) { i ->
+            if (DrawState.detailRois != i) {
+                DrawState.detailRois = i
+                if (mode == 3) recompute()
+            }
+        }
+        adv.addView(detSeg)
+        adv.addView(hint(L.t(
+            "Ana haritada en çok bozulan yerler (parmaklar, kordon, yazı) ekran çözünürlüğünde ayrıca çizilir. Her bölge yaklaşık %3-5 daha fazla çizgi ve ~20-30 sn ekler; 3 en detaylı, Kapalı en hızlı.",
+            "The places that suffer most in the main map (fingers, laces, text) are drawn separately at screen resolution. Each area adds about 3-5% more strokes and ~20-30 s; 3 = most detail, Off = fastest.",
+            "Les endroits les plus dégradés de la carte principale (doigts, lacets, texte) sont redessinés séparément en pleine résolution. Chaque zone ajoute env. 3-5 % de traits et ~20-30 s ; 3 = le plus détaillé, Désactivé = le plus rapide."
+        )))
+        adv.addView(hint(L.t(
+            "Sadeleştirme ayarı küçük ve renkçe birbirine çok yakın lekeleri önce siler (gözde en az fark edilenler); belirgin renk farkı olan ince şeritler (kordon, bilek bandı) korunur.",
+            "The simplify setting removes small blobs of very similar colour first (the least noticeable); thin strips with clear colour contrast (laces, wrist bands) are kept.",
+            "Le réglage de simplification supprime d'abord les petites taches de couleur très proche (les moins visibles) ; les fines bandes bien contrastées (lacets, poignets) sont conservées."
+        )))
         c2.addView(collapsible(L.t("Gelişmiş", "Advanced", "Avancé"), advOpen, { advOpen = it }, adv))
         updateGroups()
         root.addView(c2)
@@ -645,7 +681,7 @@ class MainActivity : AppCompatActivity() {
         serviceBadge = pill("", GOOD, 0x2234D399)
         c3.addView(setupRow(
             L.t("Erişilebilirlik servisi", "Accessibility service", "Service d'accessibilité"),
-            L.t("Listeden AutoDraw'u aç", "Turn on AutoDraw in the list", "Activez AutoDraw dans la liste"),
+            L.t("Listeden AutoDraw'i aç", "Turn on AutoDraw in the list", "Activez AutoDraw dans la liste"),
             serviceBadge
         ) {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -785,7 +821,7 @@ class MainActivity : AppCompatActivity() {
     /** Looks at the image, picks all the settings itself, refreshes the UI and calculates. */
     private fun applyAuto(bmp: Bitmap) {
         // The Instagram background and brush thickness depend not on the image but on the user's real setting in Instagram:
-        // auto settings don't touch them.
+        // otomatik ayar bunlara dokunmaz.
         val r = AutoTune.analyze(bmp, darkBg)
         mode = r.mode
         detailP = r.detail
@@ -806,13 +842,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     /** Generates the fill at the default box for the main-screen preview and the time estimate: [boxW, boxH, fitW, fitH]. */
-    private fun boxFor(cl: ColorLayers): FloatArray {
+    private fun boxFor(cl: ColorLayers): FloatArray = boxForDims(cl.w, cl.h)
+
+    private fun boxForDims(w: Int, h: Int): FloatArray {
         val dm = resources.displayMetrics
         val bw = dm.widthPixels * 0.7f
-        val asp = cl.w.toFloat() / cl.h
+        val asp = w.toFloat() / h
         val bh = (bw / asp).coerceIn(300f, dm.heightPixels * 0.7f)
-        val sc = min(bw / cl.w, bh / cl.h)
-        return floatArrayOf(bw, bh, cl.w * sc, cl.h * sc)
+        val sc = min(bw / w, bh / h)
+        return floatArrayOf(bw, bh, w * sc, h * sc)
     }
 
     private fun applyFill(fill: List<List<List<PointF>>>, box: FloatArray, brush: Int) {
@@ -851,10 +889,25 @@ class MainActivity : AppCompatActivity() {
             try {
                 val box = boxFor(cl)
                 val tRf = System.nanoTime()
-                val fill = ColorFill.generate(cl, box[2], box[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), DrawState.simplify)
-                DrawLog.log("REFILL brush=$brush ${DrawLog.ms(tRf)}ms strokes=${ColorFill.countStrokes(fill)}")
+                val fc = DrawState.faceLayers
+                var fill = ColorFill.generate(cl, box[2], box[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), DrawState.mainSimplify(fc != null && DrawState.faceRect != null))
+                val fr = DrawState.faceRect
+                var faceFill: List<List<List<PointF>>>? = null
+                if (fc != null && fr != null) {
+                    faceFill = ColorFill.generate(fc, fr.width() * box[2], fr.height() * box[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), 1, ColorFill.faceMask(fc))
+                    fill = fill.map { ColorFill.clipOutside(it, ColorFill.faceInner(fr)) }
+                }
+                var dFill: List<List<List<List<PointF>>>> = emptyList()
+                val dp = DrawState.detail
+                if (dp.isNotEmpty()) {
+                    fill = ColorFill.clipMain(fill, dp.map { it.rect })
+                    dFill = dp.map { ColorFill.detailFill(it, box[2], box[3], brush.toFloat()) }
+                }
+                DrawLog.log("REFILL brush=$brush ${DrawLog.ms(tRf)}ms strokes=${ColorFill.countStrokes(fill)} face=${faceFill?.let { ColorFill.countStrokes(it) } ?: 0}")
                 runOnUiThread {
                     if (my != fillGen || DrawState.layers !== cl || mode != 3) return@runOnUiThread
+                    DrawState.facePreviewFill = faceFill
+                    DrawState.detailFill = dFill
                     applyFill(fill, box, brush)
                 }
             } catch (e: Throwable) {
@@ -870,9 +923,27 @@ class MainActivity : AppCompatActivity() {
         if (mode != 3) return
         val cl = DrawState.layers ?: return
         val fill = DrawState.previewFill ?: return
-        val sec = ColorFill.estimateSeconds(fill, DrawState.previewFitW, DrawState.previewFitH, DrawState.speed)
-        var t = "${cl.fillCount} " + L.t("renk", "colors", "couleurs") + " · " +
-            ColorFill.countStrokes(fill) + " " + L.t("çizgi", "strokes", "traits") + " · " + ColorFill.formatTime(sec)
+        var sec = ColorFill.estimateSeconds(fill, DrawState.previewFitW, DrawState.previewFitH, DrawState.speed)
+        var strokeTotal = ColorFill.countStrokes(fill)
+        var colorTxt = "${cl.fillCount}"
+        val fc = DrawState.faceLayers
+        val fr = DrawState.faceRect
+        val ff = DrawState.facePreviewFill
+        if (fc != null && fr != null && ff != null) {
+            sec += ColorFill.estimateSeconds(ff, fr.width() * DrawState.previewFitW, fr.height() * DrawState.previewFitH, DrawState.speed)
+            strokeTotal += ColorFill.countStrokes(ff)
+            colorTxt += "+${fc.fillCount}"
+        }
+        val dpv = DrawState.detail
+        val dfv = DrawState.detailFill
+        for (i in dpv.indices) {
+            if (i >= dfv.size) break
+            sec += ColorFill.estimateSeconds(dfv[i], dpv[i].rect.width() * DrawState.previewFitW, dpv[i].rect.height() * DrawState.previewFitH, DrawState.speed)
+            strokeTotal += ColorFill.countStrokes(dfv[i])
+            colorTxt += "+${dpv[i].cl.fillCount}"
+        }
+        var t = "$colorTxt " + L.t("renk", "colors", "couleurs") + " · " +
+            strokeTotal + " " + L.t("çizgi", "strokes", "traits") + " · " + ColorFill.formatTime(sec)
         if (sec > 480) {
             t += "\n" + L.t(
                 "Uzun sürer: fırçayı kalınlaştır veya renk sayısını azalt.",
@@ -884,6 +955,40 @@ class MainActivity : AppCompatActivity() {
         info.text = t
     }
 
+    private var faceCacheBmp: Bitmap? = null
+    private var faceCache: RectF? = null
+
+    /** Face box (cached; called on the worker thread). */
+    private fun faceFor(bmp: Bitmap): RectF? {
+        if (faceCacheBmp === bmp) return faceCache
+        val r = FaceDetect.detect(applicationContext, bmp)
+        faceCacheBmp = bmp
+        faceCache = r
+        return r
+    }
+
+    /**
+     * Region for the face second pass (0..1 in image space): ~1.5x the face box (hair + neck). Not used if the face is already very large (wider than
+     * ~46% of the image) or very small (<6%, false-positive risk).
+     */
+    private fun roiFor(face: RectF?, bw: Int, bh: Int): RectF? {
+        if (face == null) return null
+        val fwn = face.width()
+        if (fwn < 0.04f || fwn > 0.38f) return null
+        val wpx = fwn * bw
+        val cx = (face.left + face.right) / 2f * bw
+        val cy = (face.top + face.bottom) / 2f * bh
+        val s = 1.5f * wpx
+        val x0 = max(0f, cx - s / 2f)
+        val y0 = max(0f, cy - s / 2f)
+        val x1 = min(bw.toFloat(), cx + s / 2f)
+        val y1 = min(bh.toFloat(), cy + s / 2f)
+        if (x1 - x0 < 48f || y1 - y0 < 48f) return null
+        val r = RectF(x0 / bw, y0 / bh, x1 / bw, y1 / bh)
+        if (r.width() * r.height() > 0.45f) return null
+        return r
+    }
+
     private fun recompute() {
         val bmp = bitmap ?: return
         val my = ++gen
@@ -893,26 +998,99 @@ class MainActivity : AppCompatActivity() {
         if (mode == 3) {
             val n = colorsN
             DrawState.maxColors = n
-            val maxSide = 200 + detailP * 3
+            // v37: above 70 the curve steepens: detail 100 -> 790 (screen box resolution ~504x787). Offline test: map 500 -> 787
+            // brings out eyes/brows/iris on a face; strokes 10326 -> ~12900 (+25%). 70 and below use the old curve (200+3*d).
+            val maxSide0 = if (detailP <= 70) 200 + detailP * 3 else 410 + ((detailP - 70) * 12.7f).toInt()
             val dark = darkBg
             worker.execute {
                 if (my != gen) return@execute
                 try {
                     val tA = System.currentTimeMillis()
-                    val cl = ColorQuant.build(bmp, n, maxSide, dark)
-                    val tB = System.currentTimeMillis()
+                    // v38: if a face was found, the face region is drawn separately, at screen resolution and with a local palette.
+                    // v41: since the face pass carries the face detail, the main map does not exceed 400 (offline: same ΔE, ~8% fewer strokes).
+                    val roi = if (DrawState.faceOn) roiFor(faceFor(bmp), bmp.width, bmp.height) else null
+                    val maxSide = if (roi != null) min(maxSide0, DrawState.FACE_MAIN_SIDE) else maxSide0
                     val brush = brushP
-                    val box = boxFor(cl)
-                    val fill = ColorFill.generate(cl, box[2], box[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), DrawState.simplify)
-                    DrawLog.log("CALC build=${tB - tA}ms fill=${System.currentTimeMillis() - tB}ms map=${cl.w}x${cl.h} strokes=${ColorFill.countStrokes(fill)}")
+                    // v47: the face pass is built AT THE SAME TIME as the main map (independent of each other); total waiting gets shorter.
+                    // The screen/source ratio depends only on the aspect ratio, so it can be computed before the main map finishes.
+                    val faceTask: java.util.concurrent.FutureTask<ColorLayers?>? = if (roi != null) {
+                        val t = java.util.concurrent.FutureTask<ColorLayers?> {
+                            try {
+                                val x0 = (roi.left * bmp.width).toInt().coerceIn(0, bmp.width - 2)
+                                val y0 = (roi.top * bmp.height).toInt().coerceIn(0, bmp.height - 2)
+                                val cw = (roi.width() * bmp.width).toInt().coerceIn(2, bmp.width - x0)
+                                val ch = (roi.height() * bmp.height).toInt().coerceIn(2, bmp.height - y0)
+                                val crop = Bitmap.createBitmap(bmp, x0, y0, cw, ch)
+                                val bx = boxForDims(bmp.width, bmp.height)
+                                val scr = bx[2] / bmp.width            // ekran pikseli / kaynak pikseli
+                                val faceSide = (max(cw, ch) * scr).roundToInt().coerceIn(100, 600)
+                                val built = ColorQuant.build(crop, min(8, max(6, n)), faceSide, dark, HybridLabel.FACE_LAMBDA)
+                                val r = SkinLines.attach(built)
+                                DrawLog.log("FACE roi=%.3f,%.3f,%.3f,%.3f crop=${cw}x$ch map=${built.w}x${built.h} colors=${built.fillCount}".format(roi.left, roi.top, roi.right, roi.bottom))
+                                r
+                            } catch (e: Throwable) {
+                                DrawLog.log("FACE build ERR " + android.util.Log.getStackTraceString(e))
+                                null
+                            }
+                        }
+                        Thread(t, "face-build").start()
+                        t
+                    } else null
+                    var cl = ColorQuant.build(bmp, n, maxSide, dark)
+                    val clFace: ColorLayers? = faceTask?.get()
+                    val tB = System.currentTimeMillis()
+                    val faceCl = clFace
+                    // v41: if the face pass could not be built the main drawing must not stay coarse: rebuild at full detail
+                    if (roi != null && faceCl == null && maxSide != maxSide0) {
+                        cl = ColorQuant.build(bmp, n, maxSide0, dark)
+                        DrawLog.log("FACE none -> main map rebuilt at full detail maxSide=$maxSide0")
+                    }
+                    val clMain = cl
+                    val boxMain = boxFor(clMain)
+                    val faceActive = roi != null && faceCl != null
+                    val simpMain = DrawState.mainSimplify(faceActive)
+                    val fillRaw = ColorFill.generate(clMain, boxMain[2], boxMain[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), simpMain)
+                    var fill = fillRaw
+                    var faceFill: List<List<List<PointF>>>? = null
+                    if (roi != null && faceCl != null) {
+                        faceFill = ColorFill.generate(faceCl, roi.width() * boxMain[2], roi.height() * boxMain[3], brush.toFloat(), ColorFill.strokeCap(brush.toFloat()), ColorFill.linkRows(), 1, ColorFill.faceMask(faceCl))
+                        fill = fillRaw.map { ColorFill.clipOutside(it, ColorFill.faceInner(roi)) }
+                        DrawLog.log("FACE strokes main ${ColorFill.countStrokes(fillRaw)} -> ${ColorFill.countStrokes(fill)} (outside face region) + face ${ColorFill.countStrokes(faceFill)} mainSide=$maxSide simplify=$simpMain")
+                    }
+                    // v49: extra detail pass for the region(s) with the highest error (hand, cord...)
+                    var passes: List<DetailPass> = emptyList()
+                    var passFills: List<List<List<List<PointF>>>> = emptyList()
+                    if (DrawState.detailRois > 0) {
+                        try {
+                            val tD = System.currentTimeMillis()
+                            val rects = DetailRoi.pick(bmp, clMain, if (faceActive) roi else null, DrawState.detailRois)
+                            val scr = boxMain[2] / bmp.width
+                            passes = rects.mapNotNull { r -> DetailRoi.buildPass(bmp, r, n, dark, scr)?.let { DetailPass(it, r) } }
+                            passFills = passes.map { ColorFill.detailFill(it, boxMain[2], boxMain[3], brush.toFloat()) }
+                            fill = ColorFill.clipMain(fill, passes.map { it.rect })
+                            DrawLog.log("DETAIL passes=${passes.size} strokes=${passFills.sumOf { ColorFill.countStrokes(it) }} ${System.currentTimeMillis() - tD}ms")
+                        } catch (e: Throwable) {
+                            DrawLog.log("DETAIL ERR " + android.util.Log.getStackTraceString(e))
+                            passes = emptyList(); passFills = emptyList()
+                        }
+                    }
+                    val passesF = passes
+                    val passFillsF = passFills
+                    DrawLog.log("CALC build=${tB - tA}ms fill=${System.currentTimeMillis() - tB}ms map=${clMain.w}x${clMain.h} strokes=${ColorFill.countStrokes(fill)}")
+                    val faceRoiFinal = if (faceCl != null) roi else null
                     runOnUiThread {
                         if (my != gen) return@runOnUiThread
+                        DrawState.faceLayers = faceCl
+                        DrawState.faceRect = faceRoiFinal
+                        DrawState.facePreviewFill = faceFill
+                        DrawState.detail = passesF
+                        DrawState.detailFill = passFillsF
                         DrawState.colorMode = true
-                        DrawState.layers = cl
+                        DrawState.layers = clMain
                         DrawState.strokes = emptyList()
-                        DrawState.aspect = cl.w.toFloat() / cl.h
+                        DrawState.aspect = clMain.w.toFloat() / clMain.h
                         DrawState.darkBg = dark
-                        applyFill(fill, box, brush)
+                        applyFill(fill, boxMain, brush)
                         if (brush != brushP) refill()   // if the brush changed while the calculation was running
                     }
                 } catch (e: Throwable) {
@@ -944,6 +1122,11 @@ class MainActivity : AppCompatActivity() {
                     DrawState.colorMode = false
                     DrawState.layers = null
                     DrawState.previewFill = null
+                    DrawState.faceLayers = null
+                    DrawState.faceRect = null
+                    DrawState.facePreviewFill = null
+                    DrawState.detail = emptyList()
+                    DrawState.detailFill = emptyList()
                     DrawState.strokes = r.strokes
                     DrawState.aspect = r.aspect
                     DrawState.darkBg = params.darkBg
@@ -1005,6 +1188,39 @@ class StrokePreview(ctx: android.content.Context) : View(ctx) {
                         }
                         layerPaths.add(p)
                         layerColors.add(cl.colors[k])
+                    }
+                    val fc = DrawState.faceLayers
+                    val ff = DrawState.facePreviewFill
+                    val fr = DrawState.faceRect
+                    if (fc != null && ff != null && fr != null) {
+                        for (k in ff.indices) {
+                            if (k >= fc.count) break
+                            val p = Path()
+                            for (st in ff[k]) {
+                                DrawState.appendStroke(
+                                    p, st,
+                                    pad + f.left + fr.left * f.width(), pad + f.top + fr.top * f.height(),
+                                    f.width() * fr.width(), f.height() * fr.height()
+                                )
+                            }
+                            layerPaths.add(p)
+                            layerColors.add(fc.colors[k])
+                        }
+                    }
+                    val dpp = DrawState.detail
+                    val dff = DrawState.detailFill
+                    for (i in dpp.indices) {
+                        if (i >= dff.size) break
+                        val pr = dpp[i].rect
+                        for (k in dff[i].indices) {
+                            if (k >= dpp[i].cl.count) break
+                            val p = Path()
+                            for (st in dff[i][k]) {
+                                DrawState.appendStroke(p, st, pad + f.left + pr.left * f.width(), pad + f.top + pr.top * f.height(), f.width() * pr.width(), f.height() * pr.height())
+                            }
+                            layerPaths.add(p)
+                            layerColors.add(dpp[i].cl.colors[k])
+                        }
                     }
                 }
             } else {

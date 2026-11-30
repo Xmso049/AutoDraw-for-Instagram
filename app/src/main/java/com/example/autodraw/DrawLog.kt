@@ -30,6 +30,7 @@ import java.util.concurrent.Executors
 object DrawLog {
     /** Set per build flavor in app/build.gradle.kts. False = no log file is created in Downloads. */
     val ENABLED: Boolean = BuildConfig.LOGGING
+    @Volatile var verboseDiag = false
 
     private val io = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())

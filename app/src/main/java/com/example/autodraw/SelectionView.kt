@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
 import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.View
@@ -89,6 +90,9 @@ class SelectionView(
 
     // Color mode preview cache (regenerated when box size / brush / layers change)
     private val layerPaths = ArrayList<Path>()
+    private val facePaths = ArrayList<Path>()
+    private val faceColors = ArrayList<Int>()
+    private var mainFillCount = Int.MAX_VALUE
     private var cacheLayers: ColorLayers? = null
     private var cacheW = 0
     private var cacheH = 0
@@ -148,8 +152,13 @@ class SelectionView(
         // The preview is generated with the SAME settings as the real drawing (upper limit, row merging, simplification)
         val cap = ColorFill.strokeCap(b)
         val link = ColorFill.linkRows()
-        val simp = DrawState.simplify
-        val sig = cap * 31 * 31 + (if (link) 31 else 0) + simp
+        val fc = DrawState.faceLayers
+        val fr = DrawState.faceRect
+        val faceOk = fc != null && fr != null && DrawState.faceOn
+        // v42: the preview uses the SAME computation as the real drawing (buildSteps): face pass + same simplify
+        val simp = DrawState.mainSimplify(faceOk)
+        val dps = DrawState.detail
+        val sig = ((cap * 31 * 31 + (if (link) 31 else 0) + simp) * 31 + (if (faceOk) System.identityHashCode(fc) else 0)) * 31 + dps.fold(0) { a, d -> a * 17 + System.identityHashCode(d) }
         val currentSpeed = DrawState.speed
         val currentTurbo = DrawState.turbo
         val currentBatch = DrawState.batch
@@ -184,20 +193,60 @@ class SelectionView(
             worker.execute {
                 if (token != fillToken) return@execute
                 try {
-                    val fill = ColorFill.generate(cl, fw, fh, b, cap, link, simp)
+                    var fill = ColorFill.generate(cl, fw, fh, b, cap, link, simp)
+                    var faceFill: List<List<List<PointF>>>? = null
+                    if (faceOk && fc != null && fr != null) {
+                        faceFill = ColorFill.generate(fc, fr.width() * fw, fr.height() * fh, b, cap, link, 1, ColorFill.faceMask(fc))
+                        fill = fill.map { ColorFill.clipOutside(it, ColorFill.faceInner(fr)) }
+                    }
+                    val dFills = dps.map { ColorFill.detailFill(it, fw, fh, b) }
+                    if (dps.isNotEmpty()) fill = ColorFill.clipMain(fill, dps.map { it.rect })
                     val paths = ArrayList<Path>(fill.size)
                     for (layer in fill) {
                         val p = Path()
                         for (st in layer) DrawState.appendStroke(p, st, fl, ft, fw, fh)
                         paths.add(p)
                     }
-                    val sec = ColorFill.estimateSeconds(fill, fw, fh, currentSpeed)
-                    val txt = "${ColorFill.countStrokes(fill)} " + L.t("çizgi", "strokes", "traits") +
+                    val fpaths = ArrayList<Path>()
+                    val fcols = ArrayList<Int>()
+                    var sec = ColorFill.estimateSeconds(fill, fw, fh, currentSpeed)
+                    var nStrokes = ColorFill.countStrokes(fill)
+                    if (faceFill != null && fc != null && fr != null) {
+                        for ((i, layer) in faceFill.withIndex()) {
+                            if (i >= fc.count) break
+                            val p = Path()
+                            for (st in layer) DrawState.appendStroke(p, st, fl + fr.left * fw, ft + fr.top * fh, fr.width() * fw, fr.height() * fh)
+                            fpaths.add(p)
+                            fcols.add(fc.colors[i])
+                        }
+                        sec += ColorFill.estimateSeconds(faceFill, fr.width() * fw, fr.height() * fh, currentSpeed)
+                        nStrokes += ColorFill.countStrokes(faceFill)
+                    }
+ // detail passes (v49)
+                    for (di in dps.indices) {
+                        val pr = dps[di].rect
+                        for ((i, layer) in dFills[di].withIndex()) {
+                            if (i >= dps[di].cl.count) break
+                            val p = Path()
+                            for (st in layer) DrawState.appendStroke(p, st, fl + pr.left * fw, ft + pr.top * fh, pr.width() * fw, pr.height() * fh)
+                            fpaths.add(p)
+                            fcols.add(dps[di].cl.colors[i])
+                        }
+                        sec += ColorFill.estimateSeconds(dFills[di], pr.width() * fw, pr.height() * fh, currentSpeed)
+                        nStrokes += ColorFill.countStrokes(dFills[di])
+                    }
+                    val txt = "$nStrokes " + L.t("çizgi", "strokes", "traits") +
                         " · " + ColorFill.formatTime(sec)
+                    val fillCnt = cl.fillCount
                     post {
                         if (token != fillToken) return@post
                         layerPaths.clear()
                         layerPaths.addAll(paths)
+                        facePaths.clear()
+                        facePaths.addAll(fpaths)
+                        faceColors.clear()
+                        faceColors.addAll(fcols)
+                        mainFillCount = fillCnt
                         infoText = txt
                         fillReady = true
                         invalidate()
@@ -225,10 +274,19 @@ class SelectionView(
                 canvas.drawBitmap(cl.preview, null, f, bmpPaint)
             } else {
                 brushPaint.strokeWidth = max(1f, DrawState.brushPx)
+                // Order is the same as the real drawing: main fill, face layers, main outline / highlight
                 for (i in layerPaths.indices) {
                     if (i >= cl.count) break
+                    if (i == mainFillCount) for (j in facePaths.indices) {
+                        brushPaint.color = faceColors[j]
+                        canvas.drawPath(facePaths[j], brushPaint)
+                    }
                     brushPaint.color = cl.colors[i]
                     canvas.drawPath(layerPaths[i], brushPaint)
+                }
+                if (mainFillCount >= layerPaths.size) for (j in facePaths.indices) {
+                    brushPaint.color = faceColors[j]
+                    canvas.drawPath(facePaths[j], brushPaint)
                 }
                 if (infoText.isNotEmpty()) {
                     val tw = infoPaint.measureText(infoText)

@@ -40,6 +40,8 @@ import kotlin.math.min
  * Since it uses TYPE_ACCESSIBILITY_OVERLAY, the "display over other apps" permission isn't needed.
  */
 class DrawService : AccessibilityService() {
+    private val CALL_ALARM_HINTS = listOf("incallui", "dialer", "telecom", "deskclock", "clockpackage", "alarm", "com.android.phone")
+
 
     companion object {
         @Volatile
@@ -47,7 +49,7 @@ class DrawService : AccessibilityService() {
     }
 
     /** A layer in color mode: color + strokes in screen coordinates. */
-    private class ColorStep(val color: Int, val strokes: List<List<PointF>>, val special: Boolean = false)
+    private class ColorStep(val color: Int, val strokes: List<List<PointF>>, val special: Boolean = false, val fromFace: Boolean = false)
 
     /** A thin, non-touchable frame that shows the drawing area. */
     private class FrameView(ctx: Context) : View(ctx) {
@@ -123,6 +125,10 @@ class DrawService : AccessibilityService() {
     @Volatile private var paceWarmed = false
     @Volatile private var preparing = false
     @Volatile private var cancelled = false
+    /** v43: pause. The current gesture finishes; the next one waits until resumed. */
+    @Volatile private var paused = false
+    private var pauseBtn: TextView? = null
+    private var audioModeListener: Any? = null
 
     override fun onServiceConnected() {
         L.init(this)
@@ -139,10 +145,12 @@ class DrawService : AccessibilityService() {
         } catch (_: Throwable) {
         }
         instance = this
+        registerCallWatch()
         DrawLog.log("SERVICE CONNECTED batchMax=${DrawState.batchMax} frameMs=${DrawTiming.frameMs}")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        unregisterCallWatch()
         cancelled = true
         drawing = false
         removeStopButton()
@@ -155,7 +163,60 @@ class DrawService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        // v43: if a call / alarm screen comes to the front during drawing, pause automatically (so touches don't go to the wrong app)
+        if (event == null || !drawing || paused) return
+        if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
+        val pkg = event.packageName?.toString()?.lowercase() ?: return
+        if (pkg == packageName) return
+        val hit = CALL_ALARM_HINTS.any { pkg.contains(it) }
+        if (hit) {
+            DrawLog.log("AUTO PAUSE window pkg=$pkg")
+            setPaused(true, true)
+        }
+    }
+
+    private fun registerCallWatch() {
+        if (Build.VERSION.SDK_INT < 31) return
+        try {
+            val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
+            val l = android.media.AudioManager.OnModeChangedListener { mode ->
+                if (drawing && !paused && (mode == android.media.AudioManager.MODE_RINGTONE || mode == android.media.AudioManager.MODE_IN_CALL)) {
+                    DrawLog.log("AUTO PAUSE audio mode=$mode")
+                    setPaused(true, true)
+                }
+            }
+            am.addOnModeChangedListener(mainExecutor, l)
+            audioModeListener = l
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterCallWatch() {
+        if (Build.VERSION.SDK_INT < 31) return
+        try {
+            val l = audioModeListener as? android.media.AudioManager.OnModeChangedListener ?: return
+            (getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager).removeOnModeChangedListener(l)
+        } catch (_: Throwable) {
+        }
+        audioModeListener = null
+    }
+
+    /** Pause / resume. [auto]: automatic on call/alarm; resuming is always by user touch. */
+    private fun setPaused(p: Boolean, auto: Boolean = false) {
+        if (paused == p) return
+        paused = p
+        DrawLog.log(if (p) "PAUSED auto=$auto" else "RESUMED")
+        handler.post {
+            pauseBtn?.text = if (p) L.t("Devam", "Resume", "Reprendre") else L.t("Duraklat", "Pause", "Pause")
+            pauseBtn?.background = rounded(if (p) 0xE62E7D32.toInt() else 0xE6444455.toInt(), 18)
+            if (p) showBanner(
+                if (auto) L.t("Arama/alarm algılandı, duraklatıldı. Hazır olunca 'Devam'a dokun", "Call/alarm detected, paused. Tap Resume when ready", "Appel/alarme détecté, en pause. Touchez Reprendre")
+                else L.t("Duraklatıldı", "Paused", "En pause"),
+                if (auto) 4000 else 1500
+            )
+        }
+    }
 
     override fun onInterrupt() {
         cancelled = true
@@ -388,6 +449,10 @@ class DrawService : AccessibilityService() {
             onEnd(i)
             return
         }
+        if (paused) {   // v43: paused; wait until resumed or stopped
+            handler.postDelayed({ drawNext(list, i, fails, onEnd) }, 250)
+            return
+        }
         val variant = if (AB_TEST && curLayerIdx in 0..1) (abCounter++ % 4) else 0
         val maxN0 = paceCap.coerceIn(1, DrawState.strokesPerGesture())
         val maxN = if (variant == 1 || variant == 3) min(4, maxN0) else maxN0
@@ -418,7 +483,7 @@ class DrawService : AccessibilityService() {
                 path.lineTo(pts[k].x, pts[k].y)
                 len += hypot(pts[k].x - pts[k - 1].x, pts[k].y - pts[k - 1].y)
             }
-            if (len < 1f) path.lineTo(pts[0].x + 0.6f, pts[0].y)   // dot
+            if (len < 1f) path.lineTo(pts[0].x + 0.6f, pts[0].y)   // nokta
             // v21: the v20 log + screenshot showed the line ENDS stay incomplete (on the white layer ink is 97-99% at the start,
             // ~45-50% in the last 3-9 px). The line end is extended by TAIL_EXT px; the size of the deviation is tracked from the MISS table in the log.
             if (TAIL_EXT > 0f && len >= 6f && pts.size >= 2) {
@@ -563,7 +628,7 @@ class DrawService : AccessibilityService() {
         return Pair(out, ends)
     }
 
-    // ---------- Adaptive tempo ----------
+    // ---------- Uyarlanabilir tempo ----------
     // Same image, same speed: the stroke count / durations don't change. Only the wait between groups and the group size
     // adjust themselves according to the system's actual response (callback delay, cancellations, heat).
 
@@ -600,7 +665,7 @@ class DrawService : AccessibilityService() {
         }
     }
 
-    // ---------- Color ----------
+    // ---------- Renkli ----------
 
     private fun startColor() {
         val v = overlay ?: return
@@ -652,23 +717,77 @@ class DrawService : AccessibilityService() {
 
     /** Layer -> strokes in screen coordinates. [colorOf] gives the color of each layer. */
     private fun buildSteps(
-        cl: ColorLayers, ox: Float, oy: Float, fw: Float, fh: Float, maxX: Float, maxY: Float
+        cl: ColorLayers, ox: Float, oy: Float, fw: Float, fh: Float, maxX: Float, maxY: Float,
+        face: ColorLayers? = DrawState.faceLayers,
+        detail: List<DetailPass> = DrawState.detail
     ): List<ColorStep> {
         val tG = System.nanoTime()
         val fill = ColorFill.generate(
             cl, fw, fh, DrawState.brushPx,
-            ColorFill.strokeCap(DrawState.brushPx), ColorFill.linkRows(), DrawState.simplify
+            ColorFill.strokeCap(DrawState.brushPx), ColorFill.linkRows(), DrawState.mainSimplify(face != null && DrawState.faceRect != null)
         )
         DrawLog.log("BUILDSTEPS generate ${DrawLog.ms(tG)}ms box=${fw.toInt()}x${fh.toInt()} brush=${DrawState.brushPx} strokes=${ColorFill.countStrokes(fill)} est=${ColorFill.estimateSeconds(fill, fw, fh, DrawState.speed)}s")
         val list = ArrayList<ColorStep>()
+        val fr: RectF? = if (face != null) DrawState.faceRect else null
         for (k in 0 until cl.count) {
             if (k >= fill.size || fill[k].isEmpty()) continue
-            DrawLog.log("  STEP layer=$k color=#%06X strokes=${fill[k].size}".format(cl.colors[k] and 0xFFFFFF))
-            val scrStrokes = fill[k].flatMap { st ->
+            // v38: main strokes inside the face region are dropped (the face second pass redraws it)
+            var src = if (fr != null) ColorFill.clipOutside(fill[k], ColorFill.faceInner(fr)) else fill[k]
+            for (d in detail) src = ColorFill.clipOutside(src, ColorFill.faceInner(d.rect))
+            if (src.isEmpty()) continue
+            DrawLog.log("  STEP layer=$k color=#%06X strokes=${src.size}".format(cl.colors[k] and 0xFFFFFF))
+            val scrStrokes = src.flatMap { st ->
                 clipStroke(st.map { PointF(ox + it.x * fw, oy + it.y * fh) }, maxX, maxY)
             }
             list.add(ColorStep(cl.colors[k], scrStrokes, k >= cl.fillCount))
         }
+        fun addPass(face: ColorLayers, fr: RectF, simp: Int, tag: String) {
+            try {
+                val tF = System.nanoTime()
+                val rw = fr.width()
+                val rh = fr.height()
+                val faceFill = ColorFill.generate(
+                    face, rw * fw, rh * fh, DrawState.brushPx,
+                    ColorFill.strokeCap(DrawState.brushPx), ColorFill.linkRows(), simp, ColorFill.faceMask(face)
+                )
+                val faceSteps = ArrayList<ColorStep>()
+                for (k in 0 until face.count) {
+                    if (k >= faceFill.size || faceFill[k].isEmpty()) continue
+                    DrawLog.log("  $tag STEP layer=$k color=#%06X strokes=${faceFill[k].size}".format(face.colors[k] and 0xFFFFFF))
+                    val scr = faceFill[k].flatMap { st ->
+                        clipStroke(st.map { PointF(ox + (fr.left + it.x * rw) * fw, oy + (fr.top + it.y * rh) * fh) }, maxX, maxY)
+                    }
+                    faceSteps.add(ColorStep(face.colors[k], scr, k >= face.fillCount))
+                }
+                // Face layers go after the main fill, before the main outline / highlight
+                var at = list.indexOfFirst { it.special }
+                if (at < 0) at = list.size
+                // v44: a face layer whose colour is very close to a main fill layer is placed right behind it (mergeSteps reduces it to a single colour pick:
+                // every colour pick costs ~3.8 s). There are no main strokes in the face region (clipped); order only matters in the ring margin.
+                val rest = ArrayList<ColorStep>()
+                for (fs in faceSteps) {
+                    var bi = -1
+                    var bd = 150f
+                    for (j in 0 until at) {
+                        val m = list[j]
+                        if (m.special || m.fromFace) continue
+                        val dd = ColorQuant.colorDist2(m.color and 0xFFFFFF, fs.color and 0xFFFFFF)
+                        if (dd < bd) { bd = dd; bi = j }
+                    }
+                    if (bi >= 0 && !fs.special) {
+                        var pos = bi + 1
+                        while (pos < at && list[pos].fromFace) pos++   // those attached to the same layer keep their order
+                        list.add(pos, ColorStep(fs.color, fs.strokes, false, true)); at++
+                    } else rest.add(fs)
+                }
+                list.addAll(at, rest)
+                DrawLog.log("$tag steps=${faceSteps.size} strokes=${ColorFill.countStrokes(faceFill)} ${DrawLog.ms(tF)}ms rect=%.3f,%.3f,%.3f,%.3f".format(fr.left, fr.top, fr.right, fr.bottom))
+            } catch (e: Throwable) {
+                DrawLog.log("ERR $tag steps: " + android.util.Log.getStackTraceString(e))
+            }
+        }
+        if (face != null && fr != null) addPass(face, fr, 1, "FACE")
+        for (d in detail) addPass(d.cl, d.rect, DrawState.DETAIL_SIMPLIFY, "DETAIL")
         return list
     }
 
@@ -690,7 +809,7 @@ class DrawService : AccessibilityService() {
             ) {
                 val keepColor = if (st.strokes.size > prev.strokes.size) st.color else prev.color
                 out[out.size - 1] = ColorStep(keepColor, prev.strokes + st.strokes, false)
-                DrawLog.log("MERGE steps #%06X + #%06X -> #%06X (same palette color, saves one color pick)".format(prev.color and 0xFFFFFF, st.color and 0xFFFFFF, keepColor and 0xFFFFFF))
+                DrawLog.log("MERGE steps #%06X + #%06X -> #%06X (same palette colour, saves one colour pick)".format(prev.color and 0xFFFFFF, st.color and 0xFFFFFF, keepColor and 0xFFFFFF))
             } else {
                 out.add(st)
             }
@@ -732,7 +851,7 @@ class DrawService : AccessibilityService() {
         }.start()
     }
 
-    // ---------- Automatic palette ----------
+    // ---------- Otomatik palet ----------
 
     /** Takes a screenshot (API 30+). Returns null if it fails. The callback is on the main thread. */
     @android.annotation.SuppressLint("NewApi")
@@ -1116,7 +1235,7 @@ class DrawService : AccessibilityService() {
         val dd = abs(((bc shr 16) and 255) - mean[0]) + abs(((bc shr 8) and 255) - mean[1]) + abs((bc and 255) - mean[2])
         val ok = std < 14.0 && dd < 70
         DrawState.canvasSkipOk = ok
-        DrawLog.log("CANVAS mean=#%02X%02X%02X std=%.1f baseLayer=#%06X diff=%d -> skipBase %s".format(mean[0], mean[1], mean[2], std, bc and 0xFFFFFF, dd, if (ok) "ok" else "OFF (background is not flat / not the base color, base layer will be drawn)"))
+        DrawLog.log("CANVAS mean=#%02X%02X%02X std=%.1f baseLayer=#%06X diff=%d -> skipBase %s".format(mean[0], mean[1], mean[2], std, bc and 0xFFFFFF, dd, if (ok) "ok" else "OFF (background not flat / not the base colour, base layer will be drawn)"))
     }
 
     private fun scanThenDraw(cl: ColorLayers, ox: Float, oy: Float, fw: Float, fh: Float) {
@@ -1189,7 +1308,13 @@ class DrawService : AccessibilityService() {
                     val snapped = if (DrawState.shadePick) cl
                     else ColorQuant.snapToPalette(cl, IntArray(all.size) { all[it].color }, maxC)
                     val tBs = SystemClock.uptimeMillis()
-                    list = buildSteps(snapped, ox, oy, fw, fh, maxX, maxY)
+                    val fl = DrawState.faceLayers
+                    val faceSnapped = if (fl == null || DrawState.shadePick) fl
+                    else ColorQuant.snapToPalette(fl, IntArray(all.size) { all[it].color }, maxC)
+                    val detailSnapped = DrawState.detail.map {
+                        if (DrawState.shadePick) it else DetailPass(ColorQuant.snapToPalette(it.cl, IntArray(all.size) { i -> all[i].color }, maxC), it.rect)
+                    }
+                    list = buildSteps(snapped, ox, oy, fw, fh, maxX, maxY, faceSnapped, detailSnapped)
                     list = mergeSteps(list, all)
                     DrawLog.log("STEPS built=${list.size} ms=${SystemClock.uptimeMillis() - tBs}")
                 } catch (e: Throwable) {
@@ -1720,7 +1845,7 @@ class DrawService : AccessibilityService() {
                     val bd = IntArray(4)
                     for (st in list) { val v = abTag[st]; if (v != null) tot[v]++ }
                     for (st in bad) { val v = abTag[st]; if (v != null) bd[v]++ }
-                    DrawLog.log("AB missing/total: V0(20 lines,gap1)=${bd[0]}/${tot[0]} V1(4 lines,gap1)=${bd[1]}/${tot[1]} V2(20 lines,gap2)=${bd[2]}/${tot[2]} V3(4 lines,gap2)=${bd[3]}/${tot[3]}")
+                    DrawLog.log("AB missing/total: V0(20 strokes,gap1)=${bd[0]}/${tot[0]} V1(4 strokes,gap1)=${bd[1]}/${tot[1]} V2(20 strokes,gap2)=${bd[2]}/${tot[2]} V3(4 strokes,gap2)=${bd[3]}/${tot[3]}")
                     abTag.clear()
                 }
                 try { missReport(list, bad, round) } catch (e: Throwable) { DrawLog.log("ERR missReport: $e") }
@@ -1736,7 +1861,7 @@ class DrawService : AccessibilityService() {
                         abs((color and 255) - (lastDrawnRgb and 255))
                     if (dr > 200) {
                         repickedIdx = curLayerIdx
-                        DrawLog.log("VERIFY wrong color: expected=#%06X drawn=#%06X -> re-picking color".format(color and 0xFFFFFF, lastDrawnRgb and 0xFFFFFF))
+                        DrawLog.log("VERIFY wrong colour: expected=#%06X drawn=#%06X -> re-picking colour".format(color and 0xFFFFFF, lastDrawnRgb and 0xFFFFFF))
                         after.recycle()
                         before.recycle()
                         carryShot = null
@@ -1788,10 +1913,12 @@ class DrawService : AccessibilityService() {
                     }
                 }
                 // v18: single round. A second round with the same geometry mostly didn't take in the v15 log (69%), it only cost time.
-                val maxRound = 1
+                // v46: a stroke that did not take (leaving a dark gap on the canvas) is retried not with the same geometry but slightly modified
+                // (ends extended by 1.5 px, y shifted by ±0.6 px); two rounds. Only the failures (~1-3%) are retried, so the time cost is small.
+                val maxRound = 2
                 if (bad.isNotEmpty() && round < maxRound) {
                     after.recycle()
-                    drawStrokes(bad) { d ->
+                    drawStrokes(jitterRetry(bad, round)) { d ->
                         if (cancelled || d < bad.size) {
                             before.recycle()
                             finishColor(true)
@@ -1807,6 +1934,24 @@ class DrawService : AccessibilityService() {
                     before.recycle()
                     next(after)
                 }
+            }
+        }
+    }
+
+    private fun jitterRetry(bad: List<List<PointF>>, round: Int): List<List<PointF>> {
+        val dy = if (round == 0) 0.6f else -0.6f
+        return bad.map { st ->
+            if (st.size < 2) st.map { PointF(it.x, it.y + dy) }
+            else {
+                val p0 = st[0]; val p1 = st[1]
+                val q0 = st[st.size - 2]; val q1 = st[st.size - 1]
+                val d0 = hypot(p0.x - p1.x, p0.y - p1.y).coerceAtLeast(0.01f)
+                val d1 = hypot(q1.x - q0.x, q1.y - q0.y).coerceAtLeast(0.01f)
+                val out = ArrayList<PointF>(st.size)
+                out.add(PointF(p0.x + (p0.x - p1.x) / d0 * 1.5f, p0.y + (p0.y - p1.y) / d0 * 1.5f + dy))
+                for (k in 1 until st.size - 1) out.add(PointF(st[k].x, st[k].y + dy))
+                out.add(PointF(q1.x + (q1.x - q0.x) / d1 * 1.5f, q1.y + (q1.y - q0.y) / d1 * 1.5f + dy))
+                out
             }
         }
     }
@@ -1989,7 +2134,7 @@ class DrawService : AccessibilityService() {
         // To undo, STRICT_VERIFY = true.
         if (!STRICT_VERIFY) return loose
         if (strictOnly.size * 2 > list.size) {
-            DrawLog.log("VERIFY color mismatch: strict criterion failed on ${strictOnly.size}/${list.size} lines -> loose criterion only")
+            DrawLog.log("VERIFY colour diff: strict criterion failed on ${strictOnly.size}/${list.size} strokes -> loose criterion only")
             return loose
         }
         return loose + strictOnly
@@ -2096,9 +2241,45 @@ class DrawService : AccessibilityService() {
             wm.addView(tv, lp)
             stopBtn = tv
         } catch (_: Exception) {}
+        showPauseButton(lp.x, lp.y, scr.x)
+    }
+
+    private fun showPauseButton(stopX: Int, stopY: Int, scrW: Int) {
+        if (pauseBtn != null) return
+        paused = false
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        )
+        lp.gravity = Gravity.TOP or Gravity.START
+        // To the left of Finish; below it if it doesn't fit
+        val left = stopX - dp(124)
+        if (left >= 0) { lp.x = left; lp.y = stopY } else { lp.x = stopX; lp.y = stopY + dp(52) }
+        val tv = TextView(this).apply {
+            text = L.t("Duraklat", "Pause", "Pause")
+            gravity = Gravity.CENTER
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            background = rounded(0xE6444455.toInt(), 18)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            isClickable = true
+            setOnClickListener { if (drawing) setPaused(!paused) }
+        }
+        try {
+            wm.addView(tv, lp)
+            pauseBtn = tv
+        } catch (_: Exception) {}
     }
 
     private fun removeStopButton() {
+        paused = false
+        pauseBtn?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        pauseBtn = null
         stopBtn?.let {
             try { wm.removeView(it) } catch (_: Exception) {}
         }
